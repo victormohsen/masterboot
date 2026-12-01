@@ -89,65 +89,66 @@ if [[ "$BACKUP_MODE" -eq 1 ]]; then
 fi
 
 cat > /usr/local/sbin/update-gre.sh <<'EOF'
-#!/usr/bin/env bash
-set -Eeuo pipefail
+#!/bin/bash
+set -euo pipefail
 
 CONFIG="/etc/netplan/gre.yaml"
 NEW_REMOTE="${1:-}"
 
 if [[ ! "$NEW_REMOTE" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-    echo "ERROR: remote must be an IPv4 address" >&2
-    exit 2
+    echo "ERROR: Invalid IPv4"
+    exit 1
 fi
-python3 - "$NEW_REMOTE" <<'PY'
-import ipaddress, sys
-ipaddress.IPv4Address(sys.argv[1])
-PY
 
-[[ -f "$CONFIG" ]] || { echo "ERROR: $CONFIG not found" >&2; exit 3; }
-[[ "$(grep -Ec '^[[:space:]]*remote:[[:space:]]*' "$CONFIG")" -eq 1 ]] || {
-    echo "ERROR: expected exactly one remote: entry in $CONFIG" >&2
-    exit 4
-}
+python3 -c 'import ipaddress,sys; ipaddress.IPv4Address(sys.argv[1])' "$NEW_REMOTE" || exit 1
 
-OLD_REMOTE="$(awk '/^[[:space:]]*remote:[[:space:]]*/ {print $2}' "$CONFIG")"
+if [[ ! -f "$CONFIG" ]]; then
+    echo "ERROR: Config not found"
+    exit 1
+fi
+
+if [[ $(grep -Ec '^[[:space:]]*remote:' "$CONFIG") -ne 1 ]]; then
+    echo "ERROR: Invalid remote entry count"
+    exit 1
+fi
+
+OLD_REMOTE=$(awk '/^[[:space:]]*remote:/ {print $2}' "$CONFIG")
+
 if [[ "$OLD_REMOTE" == "$NEW_REMOTE" ]]; then
-    echo "INFO: GRE remote is already $NEW_REMOTE; no Netplan restart needed"
+    echo "INFO: Already configured: $NEW_REMOTE"
     exit 0
 fi
 
 BACKUP="${CONFIG}.bak.$(date +%Y%m%d-%H%M%S)"
 cp -a "$CONFIG" "$BACKUP"
 
-if [[ "$OLD_REMOTE" != "$NEW_REMOTE" ]]; then
-    TEMP="$(mktemp /etc/netplan/gre.yaml.XXXXXX)"
-    trap 'rm -f "$TEMP"' EXIT
-    sed -E "s/^([[:space:]]*remote:[[:space:]]*).*/\\1${NEW_REMOTE}/" "$CONFIG" > "$TEMP"
-    chown root:root "$TEMP"
-    chmod 600 "$TEMP"
-    mv -f "$TEMP" "$CONFIG"
-fi
+TEMP=$(mktemp /etc/netplan/gre.yaml.XXXXXX)
+trap 'rm -f "$TEMP"' EXIT
+
+sed -E "s/^([[:space:]]*remote:[[:space:]]*).*/\1${NEW_REMOTE}/" "$CONFIG" > "$TEMP"
+chmod 600 "$TEMP"
+chown root:root "$TEMP"
+mv "$TEMP" "$CONFIG"
 
 if ! netplan generate; then
     cp -a "$BACKUP" "$CONFIG"
-    netplan generate || true
-    echo "ERROR: netplan generate failed; previous config restored" >&2
-    exit 5
+    netplan generate
+    echo "ERROR: Validation failed; backup restored"
+    exit 1
 fi
 
 if ! netplan apply; then
     cp -a "$BACKUP" "$CONFIG"
-    netplan generate || true
-    netplan apply || true
-    echo "ERROR: netplan apply failed; previous config restored" >&2
-    exit 6
+    netplan generate
+    netplan apply
+    echo "ERROR: Apply failed; backup restored"
+    exit 1
 fi
 
-echo "SUCCESS: GRE remote is $NEW_REMOTE; netplan generated and applied"
+echo "SUCCESS: GRE remote updated"
 EOF
-chmod 700 /usr/local/sbin/update-gre.sh
-chown root:root /usr/local/sbin/update-gre.sh
 
+chmod 700 /usr/local/sbin/update-gre.sh
 
 
 echo
@@ -175,23 +176,19 @@ rm -f /tmp/get-docker.sh
 
 echo
 echo "===== Configure GRE Tunnel ====="
-LOCAL_IP="$(ip -4 route get 8.8.8.8 | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')"
+LOCAL_IP="$(ip -4 route get 8.8.8.8 | awk '{print $7; exit}')"
 if [[ -z "$LOCAL_IP" ]]; then
-    echo "ERROR: Could not detect the Linux local IPv4 address."
+    echo "ERROR: Could not detect local IPv4 address."
+    exit 1
+fi
+echo "Detected Local IP: $LOCAL_IP"
+read -r -p "Enter Iran Public IP (Remote): " REMOTE_IP
+if [[ ! "$REMOTE_IP" =~ ^[A-Za-z0-9.-]+$ ]]; then
+    echo "ERROR: Invalid remote IP/hostname."
     exit 1
 fi
 
-read -r -p "Enter MikroTik public IPv4 address (GRE remote): " REMOTE_IP
-python3 - "$REMOTE_IP" <<'PY'
-import ipaddress, sys
-try:
-    ipaddress.IPv4Address(sys.argv[1])
-except Exception:
-    print("ERROR: Enter a valid MikroTik IPv4 address.", file=sys.stderr)
-    raise SystemExit(1)
-PY
-
-install -d -o root -g root -m 755 /etc/netplan
+mkdir -p /etc/netplan
 cat > /etc/netplan/gre.yaml <<EOF2
 network:
   version: 2
@@ -202,19 +199,16 @@ network:
   tunnels:
     gre1:
       mode: gre
-      local: ${LOCAL_IP}
-      remote: ${REMOTE_IP}
+      local: $LOCAL_IP
+      remote: $REMOTE_IP
       addresses:
         - 10.10.30.2/30
       mtu: 1400
 EOF2
-chown root:root /etc/netplan/gre.yaml
-chmod 600 /etc/netplan/gre.yaml
 
-echo "Applying initial Netplan configuration..."
+echo "Applying netplan..."
 netplan generate
 netplan apply
-
 
 if [[ "$BACKUP_MODE" -eq 0 ]]; then
     echo
@@ -270,25 +264,6 @@ else
 fi
 
 echo
-echo "===== Configure MikroTik SSH public key ====="
-install -d -o root -g root -m 700 /root/.ssh
-touch /root/.ssh/authorized_keys
-chmod 600 /root/.ssh/authorized_keys
-
-# Must match the private key embedded in the companion MikroTik RSC file.
-MIKROTIK_SSH_PUBLIC_KEY='ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDrfn/EtSdstRcrCMKlxTF+cUyZBefOpWyAr7ZNokpWvPU8nujmBPumeLOpwxbboSjklmKqKTuaEZ7oiVfvSzXwJ8mHn2mAdQyXpezhVERDT52jPBwLFKOWuIBE17IzJPp7SUo3Xb42GjA6rp62QyKzITizZUPjp5xCq9uID/aAXNjBik+mp+DHvzyKKGJ1J6MTu424OdLsa9SLtPSqrSvwrtoBHy7/liJ958SWMXVymdK31ijzOJmAjNRy2QaaDyz/q9RR4c3hWjJ/5nmnMdlRdrnoCokGAe1sB6tX0LmKjI77QPrzhuW7m2TI+6hy7wZF+JAaaL+QccFj9HE+pa7l'
-grep -qxF "$MIKROTIK_SSH_PUBLIC_KEY" /root/.ssh/authorized_keys || \
-    printf '%s\n' "$MIKROTIK_SSH_PUBLIC_KEY" >> /root/.ssh/authorized_keys
-
-# Root SSH is allowed by public key, not by password.
-install -d -o root -g root -m 755 /etc/ssh/sshd_config.d
-cat > /etc/ssh/sshd_config.d/90-gre-mikrotik.conf <<'SSHEOF'
-PubkeyAuthentication yes
-PermitRootLogin prohibit-password
-SSHEOF
-sshd -t
-systemctl reload ssh
-
 echo "===== Install 3X-UI ====="
 mkdir -p /root/x-ui/db
 cd /root/x-ui
@@ -311,8 +286,101 @@ if command -v docker-compose >/dev/null 2>&1; then
 else
     docker compose up -d
 fi
+echo "======================================"
+echo "public-key"
+echo "======================================"
+mkdir -p /root/.ssh
+chmod 700 /root/.ssh
 
-echo
+cat >> /root/.ssh/authorized_keys <<'EOF'
+ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDxrmO/WxS6J15r3Vjj7CxtJULzJOInBTiLvM1R6binK1LhEbweYTartR0ot+6AzZXBt106nhbkttPMIQvlmRNJhJCoZY5XArGsQSJTnTPdubP999xbUeQLa5y++AIZB4c9wVl0cKexn8F9tU/k9rblLTvlrFhWsviEGCEkT/iIjA6urgxQWOkC/IA3cd0kD80Y60EiRsZmSxacjZyspUujq4eG3liX/hHOpdjKVqiLrkUghCt6Ida6Jd38jNUZwEr/QBi3M2f6h5aoGL57EjxbPshh+Ld0Q1YmdYKBNb/paYEXutzMgIyViCf4R6ywVNCd5SNYIHiyLlnMNmBO8qWLEtvf9fD0uXItY+w8sVoFkWchWBNqZdbVhGWOp0zQZzoXicVZIg0S3CLQbxy4NHnOOsaxANNW5NQ6QaCOHheeZPT6YdydJ1rAKeavMYqJkI9PJHh+BDsfbk/c+MA0mspxrq4MaNFzMrlGvM7Fj+l/wMS3G5u45tr7mBmAMy5cRcM= s4-mikrotik
+EOF
+chmod 600 /root/.ssh/authorized_keys
+echo "======================================"
+echo "update-gre-remote"
+echo "======================================"
+
+cat > /usr/local/sbin/update-gre-remote <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+MIKROTIK_PUBLIC_IP="${1:-}"
+NETPLAN_FILE="/etc/netplan/gre.yaml"
+LOCK_FILE="/run/update-gre-remote.lock"
+
+log() {
+    echo "GRE-SYNC: $*"
+}
+
+if [[ ! "$MIKROTIK_PUBLIC_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    log "ERROR: Invalid MikroTik public IPv4 address"
+    exit 1
+fi
+
+if ! command -v flock >/dev/null 2>&1; then
+    log "ERROR: flock is unavailable"
+    exit 1
+fi
+
+exec 9>"$LOCK_FILE"
+flock -n 9 || {
+    log "Another update is already running"
+    exit 0
+}
+
+if [[ ! -f "$NETPLAN_FILE" ]]; then
+    log "ERROR: Netplan file not found: $NETPLAN_FILE"
+    exit 1
+fi
+
+if ! grep -q 'remote:' "$NETPLAN_FILE"; then
+    log "ERROR: GRE remote field not found in Netplan"
+    exit 1
+fi
+
+BACKUP="${NETPLAN_FILE}.bak"
+cp -a "$NETPLAN_FILE" "$BACKUP"
+
+TMP="$(mktemp)"
+trap 'rm -f "$TMP"' EXIT
+
+sed -E \
+    "s/^([[:space:]]*remote:[[:space:]]*).*/\1${MIKROTIK_PUBLIC_IP}/" \
+    "$NETPLAN_FILE" > "$TMP"
+
+if ! grep -Eq "^[[:space:]]*remote:[[:space:]]*${MIKROTIK_PUBLIC_IP}[[:space:]]*$" "$TMP"; then
+    log "ERROR: Could not update GRE remote address"
+    exit 1
+fi
+
+if ! cmp -s "$NETPLAN_FILE" "$TMP"; then
+    cat "$TMP" > "$NETPLAN_FILE"
+    chmod --reference="$BACKUP" "$NETPLAN_FILE"
+
+    if ! netplan generate; then
+        cp -a "$BACKUP" "$NETPLAN_FILE"
+        log "ERROR: Netplan validation failed; original file restored"
+        exit 1
+    fi
+
+    if ! netplan apply; then
+        cp -a "$BACKUP" "$NETPLAN_FILE"
+        netplan generate || true
+        log "ERROR: Netplan apply failed; original file restored"
+        exit 1
+    fi
+
+    log "Updated GRE remote address to $MIKROTIK_PUBLIC_IP"
+else
+    log "GRE remote address is already $MIKROTIK_PUBLIC_IP"
+fi
+
+exit 0
+EOF
+
+chmod 700 /usr/local/sbin/update-gre-remote
+
+
 echo "======================================"
 echo "Installation completed successfully!"
 echo "======================================"
