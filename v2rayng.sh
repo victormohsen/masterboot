@@ -1,375 +1,472 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
 
-# ==========================================
-# S4 - MIKROTIK GRE AUTO CONFIGURATION
-# RouterOS 7.13.1
-# Script owner: admin
-# ==========================================
+if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+    echo "ERROR: Run this script as root."
+    exit 1
+fi
 
-# IDENTITY
-/system identity
-set name=s4
+BACKUP_MODE=0
+OLD_SERVER=""
+DOMAIN=""
+SSL_URL=""
 
-# ==========================================
-# GRE INTERFACE
-# ==========================================
-
-# Resolve GRE endpoint from DNS before creating the tunnel.
-:local greHost "gre4.masterboot.net"
-:local greRemoteIP ""
-
-:do {
-    :set greRemoteIP [:resolve domain-name=$greHost]
-} on-error={
-    :log error ("GRE-DNS: Initial DNS resolution failed for " . $greHost)
+show_menu() {
+    echo "======================================"
+    echo "        Server Installation Script"
+    echo "======================================"
+    echo "1) Install on a new server"
+    echo "2) Migrate from an old server, then install"
+    echo
+    read -r -p "Choose an option (1 or 2): " INSTALL_CHOICE
+    case "$INSTALL_CHOICE" in
+        1) BACKUP_MODE=0 ;;
+        2)
+            BACKUP_MODE=1
+            read -r -p "Enter old server IP/hostname: " OLD_SERVER
+            if [[ ! "$OLD_SERVER" =~ ^[A-Za-z0-9.-]+$ ]]; then
+                echo "ERROR: Invalid server IP/hostname."
+                exit 1
+            fi
+            ;;
+        *) echo "ERROR: Invalid selection."; exit 1 ;;
+    esac
 }
 
-:if ([:len $greRemoteIP] > 0) do={
+transfer_from_old_server() {
+    local stage db_dir cert_dir cert_pub key_pub
+    stage="$(mktemp -d /tmp/vray-migration.XXXXXX)"
+    trap 'rm -rf "$stage"' RETURN
+    mkdir -p "$stage/certs" /root/x-ui/db
 
-    /interface gre
-    add name=gre-kharej mtu=1400 !keepalive remote-address=$greRemoteIP
+    echo
+    echo "===== Transfer database and SSL files from old server ====="
+    echo "Copying x-ui.db..."
+    scp -o StrictHostKeyChecking=accept-new "root@${OLD_SERVER}:/root/x-ui/db/x-ui.db" "$stage/x-ui.db"
+    test -s "$stage/x-ui.db" || { echo "ERROR: Database file is missing or empty."; return 1; }
 
-    /ip address
-    add address=10.10.30.1/30 interface=gre-kharej network=10.10.30.0
+    echo "Copying fullchain.pem..."
+    scp -o StrictHostKeyChecking=accept-new "root@${OLD_SERVER}:/etc/letsencrypt/live/masterboot.net/fullchain.pem" "$stage/certs/fullchain.pem"
+    echo "Copying privkey.pem..."
+    scp -o StrictHostKeyChecking=accept-new "root@${OLD_SERVER}:/etc/letsencrypt/live/masterboot.net/privkey.pem" "$stage/certs/privkey.pem"
 
-    /ip route
-    add dst-address=10.10.30.2/32 gateway=gre-kharej
+    test -s "$stage/certs/fullchain.pem" || { echo "ERROR: fullchain.pem is missing or empty."; return 1; }
+    test -s "$stage/certs/privkey.pem" || { echo "ERROR: privkey.pem is missing or empty."; return 1; }
 
-    :log info ("GRE-DNS: Initial GRE remote-address set to " . $greRemoteIP)
+    echo "Validating transferred SSL certificate and private key..."
+    openssl x509 -in "$stage/certs/fullchain.pem" -noout -checkend 0 >/dev/null
+    openssl pkey -in "$stage/certs/privkey.pem" -noout >/dev/null
+    cert_pub="$(openssl x509 -in "$stage/certs/fullchain.pem" -pubkey -noout | openssl pkey -pubin -outform DER 2>/dev/null | sha256sum | awk '{print $1}')"
+    key_pub="$(openssl pkey -in "$stage/certs/privkey.pem" -pubout -outform DER 2>/dev/null | sha256sum | awk '{print $1}')"
+    [[ -n "$cert_pub" && "$cert_pub" == "$key_pub" ]] || {
+        echo "ERROR: The SSL certificate and private key do not match."
+        return 1
+    }
 
-} else={
+    db_dir="/root/x-ui/db"
+    cert_dir="/etc/letsencrypt/live/masterboot.net"
+    mkdir -p "$db_dir" "$cert_dir"
 
-    :log error "GRE-DNS: GRE interface was not created because DNS resolution failed"
+    if [[ -e "$db_dir/x-ui.db" ]]; then
+        cp -a "$db_dir/x-ui.db" "$db_dir/x-ui.db.bak.$(date +%Y%m%d%H%M%S)"
+    fi
+    install -o root -g root -m 600 "$stage/x-ui.db" "$db_dir/x-ui.db"
+    install -o root -g root -m 644 "$stage/certs/fullchain.pem" "$cert_dir/fullchain.pem"
+    install -o root -g root -m 600 "$stage/certs/privkey.pem" "$cert_dir/privkey.pem"
 
+    echo "Database and SSL files transferred and validated successfully."
 }
 
-# ==========================================
-# NAT
-# ==========================================
+show_menu
 
-/ip firewall nat
-add chain=dstnat action=dst-nat comment="GRE-DNAT-443" \
-    dst-address-type=local protocol=tcp dst-port=443 \
-    to-addresses=10.10.30.2 to-ports=443
+echo
+ echo "===== Update System ====="
+apt update
+DEBIAN_FRONTEND=noninteractive apt install -y certbot unzip curl ufw openssh-client openssl python3 util-linux
 
-add chain=srcnat action=src-nat comment="GRE-SNAT-443" \
-    dst-address=10.10.30.2 protocol=tcp dst-port=443 \
-    to-addresses=10.10.30.1
+if [[ "$BACKUP_MODE" -eq 1 ]]; then
+    transfer_from_old_server
+fi
 
-add chain=dstnat action=dst-nat comment="GRE-DNAT-2083" \
-    dst-address-type=local protocol=tcp dst-port=2083 \
-    to-addresses=10.10.30.2 to-ports=2083
+cat > /usr/local/sbin/update-gre.sh <<'EOF'
+#!/bin/bash
+set -euo pipefail
 
-add chain=srcnat action=src-nat comment="GRE-SNAT-2083" \
-    dst-address=10.10.30.2 protocol=tcp dst-port=2083 \
-    to-addresses=10.10.30.1
-# ==========================================
-# Services
-# ==========================================
-/ip service
-set telnet disabled=yes
-set ftp disabled=yes
-set www disabled=yes
-set ssh disabled=yes
-set api disabled=yes
-set api-ssl disabled=yes
+CONFIG="/etc/netplan/gre.yaml"
+NEW_REMOTE="${1:-}"
 
-# ==========================================
-# SSH PRIVATE KEY INSTALLATION
-# USER: admin
-# ==========================================
+if [[ ! "$NEW_REMOTE" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    echo "ERROR: Invalid IPv4"
+    exit 1
+fi
 
-:local keyName "s4_gre_rsa"
+python3 -c 'import ipaddress,sys; ipaddress.IPv4Address(sys.argv[1])' "$NEW_REMOTE" || exit 1
 
-:if ([:len [/file find where name=$keyName]] = 0) do={
-    /file add name=$keyName
+if [[ ! -f "$CONFIG" ]]; then
+    echo "ERROR: Config not found"
+    exit 1
+fi
+
+if [[ $(grep -Ec '^[[:space:]]*remote:' "$CONFIG") -ne 1 ]]; then
+    echo "ERROR: Invalid remote entry count"
+    exit 1
+fi
+
+OLD_REMOTE=$(awk '/^[[:space:]]*remote:/ {print $2}' "$CONFIG")
+
+if [[ "$OLD_REMOTE" == "$NEW_REMOTE" ]]; then
+    echo "INFO: Already configured: $NEW_REMOTE"
+    exit 0
+fi
+
+BACKUP="${CONFIG}.bak.$(date +%Y%m%d-%H%M%S)"
+cp -a "$CONFIG" "$BACKUP"
+
+TEMP=$(mktemp /etc/netplan/gre.yaml.XXXXXX)
+trap 'rm -f "$TEMP"' EXIT
+
+sed -E "s/^([[:space:]]*remote:[[:space:]]*).*/\1${NEW_REMOTE}/" "$CONFIG" > "$TEMP"
+chmod 600 "$TEMP"
+chown root:root "$TEMP"
+mv "$TEMP" "$CONFIG"
+
+if ! netplan generate; then
+    cp -a "$BACKUP" "$CONFIG"
+    netplan generate
+    echo "ERROR: Validation failed; backup restored"
+    exit 1
+fi
+
+if ! netplan apply; then
+    cp -a "$BACKUP" "$CONFIG"
+    netplan generate
+    netplan apply
+    echo "ERROR: Apply failed; backup restored"
+    exit 1
+fi
+
+echo "SUCCESS: GRE remote updated"
+EOF
+
+chmod 700 /usr/local/sbin/update-gre.sh
+
+
+echo
+echo "===== Install and Configure SNMP ====="
+apt-get install -y snmpd snmp
+if [[ -f /etc/snmp/snmpd.conf ]]; then
+    cp -a /etc/snmp/snmpd.conf "/etc/snmp/snmpd.conf.bak.$(date +%Y%m%d%H%M%S)"
+fi
+cat > /etc/snmp/snmpd.conf <<'SNMPEOF'
+rocommunity fan@solar
+syslocation "Your Location"
+syscontact victor.mohsen@gmail.com
+SNMPEOF
+systemctl enable snmpd
+systemctl restart snmpd
+ufw allow 161/udp
+ufw reload
+echo "SNMP configured successfully."
+
+echo
+echo "===== Install Docker ====="
+curl -fsSL https://get.docker.com -o /tmp/get-docker.sh
+bash /tmp/get-docker.sh
+rm -f /tmp/get-docker.sh
+
+echo
+echo "===== Configure GRE Tunnel ====="
+LOCAL_IP="$(ip -4 route get 8.8.8.8 | awk '{print $7; exit}')"
+if [[ -z "$LOCAL_IP" ]]; then
+    echo "ERROR: Could not detect local IPv4 address."
+    exit 1
+fi
+echo "Detected Local IP: $LOCAL_IP"
+read -r -p "Enter Iran Public IP (Remote): " REMOTE_IP
+if [[ ! "$REMOTE_IP" =~ ^[A-Za-z0-9.-]+$ ]]; then
+    echo "ERROR: Invalid remote IP/hostname."
+    exit 1
+fi
+
+mkdir -p /etc/netplan
+cat > /etc/netplan/gre.yaml <<EOF2
+network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    eth0:
+      dhcp4: true
+  tunnels:
+    gre1:
+      mode: gre
+      local: $LOCAL_IP
+      remote: $REMOTE_IP
+      addresses:
+        - 10.10.30.2/30
+      mtu: 1400
+EOF2
+
+echo "Applying netplan..."
+netplan generate
+netplan apply
+
+if [[ "$BACKUP_MODE" -eq 0 ]]; then
+    echo
+echo "===== SSL Certificate Selection ====="
+    echo "1) Masterboot"
+    read -r -p "Enter your choice (1): " DOMAIN_CHOICE
+    case "$DOMAIN_CHOICE" in
+        1)
+            DOMAIN="Masterboot"
+            SSL_URL="https://s3.ir-thr-at1.arvanstorage.ir/masterboot/letsencrypt.zip"
+            ;;
+        *)
+            echo "WARNING: Invalid selection; skipping SSL certificate installation."
+            DOMAIN=""
+            SSL_URL=""
+            ;;
+    esac
+
+    if [[ -n "$SSL_URL" ]]; then
+        echo "Downloading SSL certificate archive..."
+        SSL_FILE="/tmp/letsencrypt.zip"
+        if curl -fL --connect-timeout 15 --max-time 60 "$SSL_URL" -o "$SSL_FILE"; then
+            if unzip -t "$SSL_FILE" >/dev/null && unzip -Z1 "$SSL_FILE" | grep -q '^letsencrypt/'; then
+                rm -rf /tmp/letsencrypt
+                if unzip -o "$SSL_FILE" -d /tmp; then
+                    if [[ -d /tmp/letsencrypt ]]; then
+                        rm -rf /etc/letsencrypt
+                        mv /tmp/letsencrypt /etc/letsencrypt
+                        chmod -R 755 /etc/letsencrypt
+                        echo "SSL certificates restored successfully."
+                    else
+                        echo "WARNING: letsencrypt directory not found in ZIP; skipping SSL installation."
+                        DOMAIN=""
+                    fi
+                else
+                    echo "WARNING: Failed to extract SSL certificate archive; skipping SSL installation."
+                    DOMAIN=""
+                fi
+            else
+                echo "WARNING: ZIP archive failed validation; skipping SSL installation."
+                DOMAIN=""
+            fi
+        else
+            echo "WARNING: Failed to download SSL certificate archive; skipping SSL installation."
+            DOMAIN=""
+        fi
+        rm -f "$SSL_FILE"
+    fi
+else
+    DOMAIN="Masterboot (transferred)"
+    echo
+    echo "Skipping SSL ZIP download because certificates were transferred from the old server."
+fi
+
+echo
+echo "===== Install 3X-UI ====="
+mkdir -p /root/x-ui/db
+cd /root/x-ui
+cat > docker-compose.yml <<'COMPOSEEOF'
+version: '3.9'
+services:
+  xui:
+    image: ghcr.io/mhsanaei/3x-ui:v2.8.8
+    container_name: x-ui
+    volumes:
+      - /root/x-ui/db/:/etc/x-ui/
+      - /etc/letsencrypt/:/etc/letsencrypt/
+    restart: unless-stopped
+    network_mode: host
+COMPOSEEOF
+
+echo "Starting 3X-UI..."
+if command -v docker-compose >/dev/null 2>&1; then
+    docker-compose up -d
+else
+    docker compose up -d
+fi
+echo "======================================"
+echo "public-key"
+echo "======================================"
+mkdir -p /root/.ssh
+chmod 700 /root/.ssh
+
+cat >> /root/.ssh/authorized_keys <<'EOF'
+ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDxrmO/WxS6J15r3Vjj7CxtJULzJOInBTiLvM1R6binK1LhEbweYTartR0ot+6AzZXBt106nhbkttPMIQvlmRNJhJCoZY5XArGsQSJTnTPdubP999xbUeQLa5y++AIZB4c9wVl0cKexn8F9tU/k9rblLTvlrFhWsviEGCEkT/iIjA6urgxQWOkC/IA3cd0kD80Y60EiRsZmSxacjZyspUujq4eG3liX/hHOpdjKVqiLrkUghCt6Ida6Jd38jNUZwEr/QBi3M2f6h5aoGL57EjxbPshh+Ld0Q1YmdYKBNb/paYEXutzMgIyViCf4R6ywVNCd5SNYIHiyLlnMNmBO8qWLEtvf9fD0uXItY+w8sVoFkWchWBNqZdbVhGWOp0zQZzoXicVZIg0S3CLQbxy4NHnOOsaxANNW5NQ6QaCOHheeZPT6YdydJ1rAKeavMYqJkI9PJHh+BDsfbk/c+MA0mspxrq4MaNFzMrlGvM7Fj+l/wMS3G5u45tr7mBmAMy5cRcM= s4-mikrotik
+EOF
+chmod 600 /root/.ssh/authorized_keys
+echo "======================================"
+echo "update-gre-remote"
+echo "======================================"
+
+cat > /usr/local/sbin/update-gre-remote <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+NETPLAN_FILE="/etc/netplan/gre.yaml"
+LOCK_FILE="/run/update-gre-remote.lock"
+
+log() {
+    printf 'GRE-SYNC: %s\n' "$*"
 }
 
-/file set [find where name=$keyName] contents="-----BEGIN RSA PRIVATE KEY-----
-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
------END RSA PRIVATE KEY-----"
+# The latest MikroTik script calls this program without an IP argument.
+# OpenSSH provides the actual SSH peer as:
+# SSH_CONNECTION="CLIENT_IP CLIENT_PORT SERVER_IP SERVER_PORT"
+if [[ $# -ne 0 ]]; then
+    log "ERROR: This updater accepts no arguments; the SSH source IP is detected automatically."
+    exit 2
+fi
 
-/user/ssh-keys/private/import user=admin private-key-file=$keyName
+SSH_PEER_IP=""
 
-/file remove [find where name=$keyName]
+if [[ -n "${SSH_CONNECTION:-}" ]]; then
+    read -r SSH_PEER_IP _SSH_CLIENT_PORT _SSH_SERVER_IP _SSH_SERVER_PORT <<< "$SSH_CONNECTION"
+elif [[ -n "${SSH_CLIENT:-}" ]]; then
+    # Fallback for SSH environments that export SSH_CLIENT instead.
+    read -r SSH_PEER_IP _SSH_CLIENT_PORT _SSH_CLIENT_REST <<< "$SSH_CLIENT"
+else
+    log "ERROR: SSH_CONNECTION and SSH_CLIENT are missing; cannot detect MikroTik source IP."
+    exit 1
+fi
 
-:log info "GRE-SYNC: SSH private key imported for admin"
+if [[ -z "$SSH_PEER_IP" ]]; then
+    log "ERROR: SSH source IP is empty."
+    exit 1
+fi
 
-# ==========================================
-# REMOVE OLD SCRIPTS AND SCHEDULERS
-# ==========================================
+# Strict IPv4 validation.
+if ! python3 - "$SSH_PEER_IP" <<'PYVALID'
+import ipaddress
+import sys
 
-/system scheduler
-remove [find where name="ubuntu-gre-sync-every-one-minutes"]
-remove [find where name="ubuntu-gre-sync-every-five-minutes"]
-remove [find where name="gre-dns-update-every-minute"]
+try:
+    ipaddress.IPv4Address(sys.argv[1])
+except (ValueError, IndexError):
+    print("GRE-SYNC: ERROR: SSH peer is not a valid IPv4 address.", file=sys.stderr)
+    raise SystemExit(1)
+PYVALID
+then
+    log "ERROR: Invalid SSH peer IPv4 address: $SSH_PEER_IP"
+    exit 1
+fi
 
-/system script
-remove [find where name="ubuntu-gre-sync"]
-remove [find where name="update-gre-dns"]
+MIKROTIK_PUBLIC_IP="$SSH_PEER_IP"
 
-# ==========================================
-# SCRIPT 1: GRE DNS AUTO UPDATE
-# OWNER: admin
-# ==========================================
+if ! command -v flock >/dev/null 2>&1; then
+    log "ERROR: flock is unavailable."
+    exit 1
+fi
 
-/system script
-add name=update-gre-dns \
-    owner=admin \
-    dont-require-permissions=no \
-    policy=read,write,test \
-    source={
+if ! command -v netplan >/dev/null 2>&1; then
+    log "ERROR: netplan is unavailable."
+    exit 1
+fi
 
-    :local host "gre4.masterboot.net"
-    :local resolved ""
-    :local current ""
-    :local gre ""
+if [[ ! -f "$NETPLAN_FILE" ]]; then
+    log "ERROR: Netplan file not found: $NETPLAN_FILE"
+    exit 1
+fi
 
-    :do {
-        :set resolved [:resolve domain-name=$host]
-    } on-error={
-        :log warning ("GRE-DNS: DNS resolution failed for " . $host)
-    }
+# Prevent concurrent executions. A busy lock returns a non-zero status so
+# MikroTik can detect that this run did not complete.
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    log "ERROR: Another GRE update is already running; retry on the next scheduler cycle."
+    exit 75
+fi
 
-    :if ([:len $resolved] = 0) do={
-        :log warning "GRE-DNS: Resolved IP is empty; existing GRE configuration was left unchanged"
-        :return
-    }
+# Exactly one active GRE remote entry must exist in this Netplan file.
+REMOTE_COUNT="$(grep -Ec '^[[:space:]]*remote:[[:space:]]*[^#[:space:]]+' "$NETPLAN_FILE" || true)"
+if [[ "$REMOTE_COUNT" -ne 1 ]]; then
+    log "ERROR: Expected exactly one active GRE remote entry; found $REMOTE_COUNT."
+    exit 1
+fi
 
-    :set gre [/interface gre find where name="gre-kharej"]
+CURRENT_REMOTE="$(awk '/^[[:space:]]*remote:[[:space:]]*/ {print $2; exit}' "$NETPLAN_FILE")"
 
-    :if ([:len $gre] = 0) do={
+if [[ "$CURRENT_REMOTE" == "$MIKROTIK_PUBLIC_IP" ]]; then
+    log "GRE remote address is already $MIKROTIK_PUBLIC_IP"
+    exit 0
+fi
 
-        /interface gre
-        add name=gre-kharej mtu=1400 !keepalive remote-address=$resolved
+# Create a timestamped backup before changing Netplan.
+BACKUP_FILE="${NETPLAN_FILE}.bak.$(date +%Y%m%d-%H%M%S)"
+if ! cp -a "$NETPLAN_FILE" "$BACKUP_FILE"; then
+    log "ERROR: Could not create Netplan backup."
+    exit 1
+fi
 
-        :set gre [/interface gre find where name="gre-kharej"]
-
-        :log warning ("GRE-DNS: GRE interface was missing and has now been created with " . $resolved)
-
-    } else={
-
-        :set current [/interface gre get $gre remote-address]
-
-        :if ($resolved != $current) do={
-
-            /interface gre set $gre remote-address=$resolved
-
-            :log info ("GRE-DNS: Remote IP changed from " . $current . " to " . $resolved)
-
-        } else={
-
-            :log info ("GRE-DNS: Remote IP unchanged: " . $current)
-
-        }
-
-    }
-
-    :if ([:len [/ip address find where address="10.10.30.1/30" and interface="gre-kharej"]] = 0) do={
-        /ip address add address=10.10.30.1/30 interface=gre-kharej network=10.10.30.0
-        :log info "GRE-DNS: GRE tunnel IP address added"
-    }
-
-    :if ([:len [/ip route find where dst-address="10.10.30.2/32" and gateway="gre-kharej"]] = 0) do={
-        /ip route add dst-address=10.10.30.2/32 gateway=gre-kharej
-        :log info "GRE-DNS: GRE host route added"
-    }
-
+TMP_FILE="$(mktemp "${NETPLAN_FILE}.tmp.XXXXXX")"
+cleanup() {
+    rm -f "$TMP_FILE"
 }
+trap cleanup EXIT
 
-# ==========================================
-# SCRIPT 2: UBUNTU GRE REMOTE IP SYNC
-# OWNER: admin
-# Ubuntu detects MikroTik source IP from SSH_CONNECTION.
-# No ipify request and no IP argument is sent.
-# ==========================================
+# Change only the remote: value; keep local, addresses, MTU and other
+# Netplan settings unchanged.
+if ! sed -E \
+    "s/^([[:space:]]*remote:[[:space:]]*).*/\\1${MIKROTIK_PUBLIC_IP}/" \
+    "$NETPLAN_FILE" > "$TMP_FILE"; then
+    log "ERROR: Failed to prepare the updated Netplan file."
+    exit 1
+fi
 
-/system script
-add name=ubuntu-gre-sync \
-    owner=admin \
-    dont-require-permissions=no \
-    policy=read,write,test,ftp \
-    source={
+UPDATED_COUNT="$(grep -Ec "^[[:space:]]*remote:[[:space:]]*${MIKROTIK_PUBLIC_IP}[[:space:]]*$" "$TMP_FILE" || true)"
+if [[ "$UPDATED_COUNT" -ne 1 ]]; then
+    log "ERROR: Could not safely replace the GRE remote entry; original file was not changed."
+    exit 1
+fi
 
-    :global ubuntuRebootAttempted
+# Preserve original ownership and permissions, then atomically replace file.
+chown --reference="$NETPLAN_FILE" "$TMP_FILE"
+chmod --reference="$NETPLAN_FILE" "$TMP_FILE"
 
-    :if ([:typeof $ubuntuRebootAttempted] = "nothing") do={
-        :set ubuntuRebootAttempted false
-    }
+if ! mv -f "$TMP_FILE" "$NETPLAN_FILE"; then
+    log "ERROR: Could not install the updated Netplan file."
+    exit 1
+fi
 
-    :local ubuntuIP ""
-    :local sshHost "gre4.masterboot.net"
-    :local sshResult ""
-    :local remoteCommand "/usr/local/sbin/update-gre-remote"
-    :local exitCode ""
-    :local output ""
+if ! netplan generate; then
+    cp -a "$BACKUP_FILE" "$NETPLAN_FILE"
+    netplan generate || true
+    log "ERROR: Netplan validation failed; original configuration restored."
+    exit 1
+fi
 
-    # --------------------------------------
-    # STEP 1: RESOLVE UBUNTU SERVER
-    # --------------------------------------
+if ! netplan apply; then
+    cp -a "$BACKUP_FILE" "$NETPLAN_FILE"
+    netplan generate || true
+    netplan apply || true
+    log "ERROR: Netplan apply failed; original configuration restored."
+    exit 1
+fi
 
-    :do {
-        :set ubuntuIP [:resolve domain-name=$sshHost]
-    } on-error={
-        :log error ("GRE-SYNC: Ubuntu DNS resolution failed: " . $sshHost)
-        :return
-    }
+log "Updated GRE remote address from SSH peer $MIKROTIK_PUBLIC_IP"
+log "Backup saved as $BACKUP_FILE"
+exit 0
+EOF
 
-    :if ([:len $ubuntuIP] = 0) do={
-        :log error "GRE-SYNC: Ubuntu IP is empty"
-        :return
-    }
+chmod 700 /usr/local/sbin/update-gre-remote
 
-    :log info ("GRE-SYNC: Ubuntu server IP: " . $ubuntuIP)
 
-    # --------------------------------------
-    # STEP 2: SSH EXECUTION
-    # Ubuntu updater reads SSH_CONNECTION itself.
-    # SSH_CONNECTION = CLIENT_IP CLIENT_PORT SERVER_IP SERVER_PORT
-    # --------------------------------------
-
-    :do {
-        :set sshResult [/system ssh-exec address=$ubuntuIP user=root command=$remoteCommand as-value]
-    } on-error={
-        :log error "GRE-SYNC: SSH connection or authentication failed"
-        :return
-    }
-
-    # --------------------------------------
-    # STEP 3: CHECK SSH RESULT
-    # --------------------------------------
-
-    :set exitCode ($sshResult->"exit-code")
-    :set output ($sshResult->"output")
-
-    :if ([:typeof $exitCode] = "nothing") do={
-        :log error ("GRE-SYNC: SSH returned no exit code. Output: " . $output)
-        :return
-    }
-
-    :if ($exitCode != 0) do={
-        :log error ("GRE-SYNC: Ubuntu updater failed. Exit code: " . $exitCode . " Output: " . $output)
-        :return
-    }
-
-    :log info ("GRE-SYNC: Ubuntu source-IP updater completed: " . $output)
-
-    # --------------------------------------
-    # STEP 4: WAIT FOR GRE CONFIGURATION
-    # --------------------------------------
-
-    :log info "GRE-SYNC: Waiting 5 seconds for GRE"
-    :delay 5s
-
-    # --------------------------------------
-    # STEP 5: PING UBUNTU GRE ADDRESS
-    # --------------------------------------
-
-    :local pingReceived 0
-    :set pingReceived [/ping address=10.10.30.2 count=5 interval=1s]
-
-    :log info ("GRE-SYNC: Ping received: " . $pingReceived . "/5")
-
-    # --------------------------------------
-    # STEP 6: CHECK GRE CONNECTIVITY
-    # --------------------------------------
-
-    :if ($pingReceived > 0) do={
-
-        :set ubuntuRebootAttempted false
-        :log info "GRE-SYNC: GRE CONNECTED - NO REBOOT REQUIRED"
-
-    } else={
-
-        :log warning "GRE-SYNC: GRE PING TIMEOUT"
-
-        # ----------------------------------
-        # STEP 7: REBOOT UBUNTU ONLY ONCE
-        # ----------------------------------
-
-        :if ($ubuntuRebootAttempted = false) do={
-
-            :set ubuntuRebootAttempted true
-            :log warning "GRE-SYNC: Sending Ubuntu reboot command"
-
-            :do {
-                /system ssh-exec address=$ubuntuIP user=root command="/usr/bin/nohup /sbin/reboot >/dev/null 2>&1 &"
-                :log warning "GRE-SYNC: Ubuntu reboot command sent"
-            } on-error={
-                :log error "GRE-SYNC: Failed to send Ubuntu reboot command"
-            }
-
-        } else={
-            :log warning "GRE-SYNC: Reboot already attempted - skipping"
-        }
-
-    }
-}
-
-# ==========================================
-# SCHEDULER 1: GRE DNS UPDATE
-# EVERY 1 MINUTE
-# ==========================================
-
-/system scheduler
-add name=gre-dns-update-every-minute \
-    start-time=startup \
-    interval=1m \
-    on-event="/system script run update-gre-dns" \
-    policy=read,write,test
-
-# ==========================================
-# SCHEDULER 2: UBUNTU IP SYNC
-# EVERY 1 MINUTE
-# ==========================================
-
-/system scheduler
-add name=ubuntu-gre-sync-every-one-minutes \
-    start-time=startup \
-    interval=1m \
-    on-event="/system script run ubuntu-gre-sync" \
-    policy=read,write,test,ftp
-
-# ==========================================
-# FINISH
-# ==========================================
-
-:log info "S4: GRE configuration completed"
-:log info "S4: SSH key assigned to admin"
-:log info "S4: DNS updater scheduler installed"
-:log info "S4: Ubuntu GRE sync scheduler installed"
+echo "======================================"
+echo "Installation completed successfully!"
+echo "======================================"
+echo "GRE Local IP : $LOCAL_IP"
+echo "GRE Remote IP: $REMOTE_IP"
+echo "Tunnel IP    : 10.10.30.2/30"
+echo "SSL Domain   : ${DOMAIN:-Not installed}"
+echo "SNMP         : Configured"
+echo "3X-UI        : Started"
+echo "======================================"
+echo
+echo "Installation completed."
+read -r -p "Reboot in 10 seconds? Type YES to confirm: " REBOOT_CONFIRM
+if [[ "$REBOOT_CONFIRM" == "YES" ]]; then
+    sleep 10
+    reboot
+else
+    echo "Reboot skipped."
+fi
